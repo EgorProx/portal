@@ -1,9 +1,10 @@
 use std::time::Instant;
 
+use super::cookie::{self, StoredCookie};
 use super::packet::{HANDSHAKE_INIT_LEN, HANDSHAKE_RESPONSE_LEN, HandshakeInitiation, HandshakeResponse};
 use super::primitives::{
     AEAD_DECRYPT, AEAD_ENCRYPT, DH, DH_GENERATE, DH_PRIVATE, DH_PUBKEY, DhError, HASH, KDF1, KDF2,
-    KDF3, LABEL_MAC1, MAC, PrivateKey, TAI64N,
+    KDF3, LABEL_MAC1, MAC, MAC_KEYED, MAC_LEN, PrivateKey, TAI64N, TIMESTAMP_LEN,
 };
 use super::session::Session;
 
@@ -53,25 +54,28 @@ const R_OFF_EMPTY: usize = 44;
 const R_OFF_MAC1: usize = 60;
 const R_OFF_MAC2: usize = 76;
 
-/// Failure while building or consuming a handshake message.
-///
-/// `Dh` and `NoInitiationInFlight` are local; the rest mean the peer's message
-/// did not authenticate and the packet should be dropped.
+/// Failure while building or consuming a handshake message. `Dh`,
+/// `NoInitiationInFlight` and `ResponseNotForUs` are local, not peer attacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeError {
     /// A Diffie-Hellman step was refused, so no message can be built. Not
     /// caused by anything the peer sent in this message.
     Dh(DhError),
-    /// The initiation did not decrypt: its `encrypted_static` failed to
-    /// authenticate, so it is forged, corrupt, or was not built for us.
+    /// `encrypted_static` failed to authenticate: forged, corrupt, or not ours.
     InitiationNotAuthentic,
-    /// The initiation authenticated, but it claims a static public key other
-    /// than the peer this tunnel is configured for.
-    WrongPeer,
+    /// The initiation authenticated, but claims a static key other than our
+    /// peer's, so this tunnel is not the one it was built for.
+    InitiationForAnotherPeer,
     /// The initiation's `encrypted_timestamp` failed to authenticate.
     TimestampNotAuthentic,
+    /// The initiation's timestamp is not newer than the greatest accepted from
+    /// this peer: a replay of a message we have already answered.
+    TimestampReplayed,
     /// The response's `encrypted_nothing` failed to authenticate.
     ResponseNotAuthentic,
+    /// The response authenticated, but answers an initiation that is not the
+    /// one in flight: a stale or duplicate response, not a forgery.
+    ResponseNotForUs,
     /// No initiation is awaiting a response, so there is nothing to consume.
     NoInitiationInFlight,
 }
@@ -88,11 +92,53 @@ pub fn mac1_key(peer_static_public: &[u8; 32]) -> [u8; 32] {
     HASH(&[LABEL_MAC1, peer_static_public])
 }
 
+/// Recovers an initiation's sender without knowing which peer sent it
+/// (§5.4.2). Only a DH against our static key opens the sealed field.
+pub fn parse_handshake_anon(
+    static_private: &[u8; 32],
+    static_public: &[u8; 32],
+    initiation: &HandshakeInitiation<'_>,
+) -> Result<[u8; 32], HandshakeError> {
+    // Ci := Hash(Construction); Hi := Hash(Ci || Identifier)
+    // Hi := Hash(Hi || Srpub)
+    let mut chaining_key = INITIAL_CHAIN_KEY;
+    let mut hash = HASH(&[&INITIAL_CHAIN_HASH, static_public]);
+
+    // Ci := Kdf1(Ci, Eipub); Hi := Hash(Hi || Eipub)
+    let initiator_ephemeral = initiation.ephemeral;
+    chaining_key = KDF1(&chaining_key, initiator_ephemeral);
+    hash = HASH(&[&hash, initiator_ephemeral]);
+
+    // (Ci, κ) := Kdf2(Ci, DH(Srpriv, Eipub))
+    // msg.static := Aead(κ, 0, Sipub, Hi)
+    let private = DH_PRIVATE(static_private);
+    let dh = DH(&private, initiator_ephemeral)?;
+    let (_, key) = KDF2(&chaining_key, &dh);
+
+    let plain = AEAD_DECRYPT(&key, 0, &hash, initiation.encrypted_static)
+        .map_err(|_| HandshakeError::InitiationNotAuthentic)?;
+
+    plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| HandshakeError::InitiationNotAuthentic)
+}
+
 pub struct Handshake {
     pub static_private: [u8; 32],
     pub peer_static_public: [u8; 32],
     pub preshared_key: Option<[u8; 32]>,
-    pub local_index: u32,
+    /// The index claimed by the initiation we await a response for.
+    /// The session built by `consume_response` must be filed under it.
+    pending_index: Option<u32>,
+    /// The `mac1` of the initiation we last sent, needed to unwrap a cookie
+    /// reply: the reply's AAD is exactly this value.
+    last_sent_mac1: Option<[u8; MAC_LEN]>,
+    /// A cookie received from the peer, put into `mac2` of later messages.
+    cookie: Option<StoredCookie>,
+    /// The greatest authenticated timestamp seen from this peer: an initiation
+    /// must beat it, which is what makes a captured message die on replay.
+    last_timestamp: Option<[u8; TIMESTAMP_LEN]>,
     ephemeral_private: Option<PrivateKey>,
     chaining_key: Option<[u8; 32]>,
     hash: Option<[u8; 32]>,
@@ -104,13 +150,15 @@ impl Handshake {
         static_private: [u8; 32],
         peer_static_public: [u8; 32],
         preshared_key: Option<[u8; 32]>,
-        local_index: u32,
     ) -> Self {
         Self {
             static_private,
             peer_static_public,
             preshared_key,
-            local_index,
+            pending_index: None,
+            last_sent_mac1: None,
+            cookie: None,
+            last_timestamp: None,
             ephemeral_private: None,
             chaining_key: None,
             hash: None,
@@ -118,16 +166,19 @@ impl Handshake {
         }
     }
 
-    /// Builds handshake initiation (message 1, §5.4.2) into `buf`, which must
-    /// hold at least `HANDSHAKE_INIT_LEN` bytes. Returns the message length.
-    pub fn format_handshake_init(&mut self, buf: &mut [u8]) -> Result<usize, HandshakeError> {
+    /// Builds handshake initiation (message 1, §5.4.2) into `buf`, returning
+    /// its length. `local_index` comes from the device, the one issuer.
+    pub fn format_handshake_init(
+        &mut self,
+        buf: &mut [u8],
+        local_index: u32,
+    ) -> Result<usize, HandshakeError> {
         // Ci := Hash(Construction); Hi := Hash(Ci || Identifier); Hi := Hash(Hi || Srpub)
         let mut chaining_key = INITIAL_CHAIN_KEY;
         let mut hash = HASH(&[&INITIAL_CHAIN_HASH, &self.peer_static_public]);
 
         // (Eipriv, Eipub) := DH-Generate()
-        // Ci := Kdf1(Ci, Eipub)
-        // Hi := Hash(Hi || Eipub)
+        // Ci := Kdf1(Ci, Eipub); Hi := Hash(Hi || Eipub)
         let (ephemeral_private, ephemeral_public) = DH_GENERATE();
         chaining_key = KDF1(&chaining_key, &ephemeral_public);
         hash = HASH(&[&hash, &ephemeral_public]);
@@ -152,7 +203,7 @@ impl Handshake {
         let msg = &mut buf[..HANDSHAKE_INIT_LEN];
         msg[0] = MSG_HANDSHAKE_INITIATION;
         msg[1..OFF_SENDER].fill(0); // reserved
-        msg[OFF_SENDER..OFF_EPHEMERAL].copy_from_slice(&self.local_index.to_le_bytes());
+        msg[OFF_SENDER..OFF_EPHEMERAL].copy_from_slice(&local_index.to_le_bytes());
         msg[OFF_EPHEMERAL..OFF_STATIC].copy_from_slice(&ephemeral_public);
         msg[OFF_STATIC..OFF_TIMESTAMP].copy_from_slice(&encrypted_static);
         msg[OFF_TIMESTAMP..OFF_MAC1].copy_from_slice(&encrypted_timestamp);
@@ -161,24 +212,32 @@ impl Handshake {
         let mac1 = MAC(&mac1_key(&self.peer_static_public), &msg[..OFF_MAC1]);
         msg[OFF_MAC1..OFF_MAC2].copy_from_slice(&mac1);
 
-        // msg.mac2 := 0^16 without a fresh cookie (§5.4.4).
-        msg[OFF_MAC2..].fill(0);
+        // msg.mac2 := Mac(cookie, msg[..mac2]) with a cookie, else 0^16.
+        let now = Instant::now();
+        let mac2 = self.mac2(now, &msg[..OFF_MAC2]);
+        msg[OFF_MAC2..].copy_from_slice(&mac2);
+
+        // A cookie reply is unwrapped with the mac1 it answers, so keep it.
+        self.last_sent_mac1 = Some(mac1);
 
         self.ephemeral_private = Some(ephemeral_private);
         self.chaining_key = Some(chaining_key);
         self.hash = Some(hash);
-        self.last_started = Some(Instant::now());
+        self.last_started = Some(now);
+        // The response must come back addressed to exactly this index.
+        self.pending_index = Some(local_index);
 
         Ok(HANDSHAKE_INIT_LEN)
     }
 
 
-    /// Builds handshake response (message 2, §5.4.3) into `buf` and returns the
-    /// session that reads the initiator's traffic.
+    /// Builds handshake response into `buf`, returning the session that reads
+    /// the initiator's traffic. The response is written under `local_index`.
     pub fn format_handshake_response(
         &mut self,
         buf: &mut [u8],
         initiation: &HandshakeInitiation<'_>,
+        local_index: u32,
     ) -> Result<Session, HandshakeError> {
         let static_private = DH_PRIVATE(&self.static_private);
         let static_public = DH_PUBKEY(&static_private);
@@ -199,7 +258,7 @@ impl Handshake {
         let initiator_static = AEAD_DECRYPT(&key, 0, &hash, initiation.encrypted_static)
             .map_err(|_| HandshakeError::InitiationNotAuthentic)?;
         if initiator_static.as_slice() != self.peer_static_public.as_slice() {
-            return Err(HandshakeError::WrongPeer);
+            return Err(HandshakeError::InitiationForAnotherPeer);
         }
         hash = HASH(&[&hash, initiation.encrypted_static]);
 
@@ -207,10 +266,19 @@ impl Handshake {
         let dh = DH(&static_private, &self.peer_static_public)?;
         let (ck, key) = KDF2(&chaining_key, &dh);
         chaining_key = ck;
-        // TODO(M4): compare against the per-peer greatest timestamp and drop
-        // replays. For now we only prove it authenticates.
-        let _timestamp = AEAD_DECRYPT(&key, 0, &hash, initiation.encrypted_timestamp)
+        let timestamp = AEAD_DECRYPT(&key, 0, &hash, initiation.encrypted_timestamp)
             .map_err(|_| HandshakeError::TimestampNotAuthentic)?;
+        let timestamp: [u8; TIMESTAMP_LEN] = timestamp
+            .as_slice()
+            .try_into()
+            .map_err(|_| HandshakeError::TimestampNotAuthentic)?;
+
+        // Replay defence (§5.4.4): the timestamp must be strictly greater
+        // than the greatest accepted, so a captured initiation cannot be
+        // presented again to mint fresh sessions.
+        if self.last_timestamp.is_some_and(|last| timestamp <= last) {
+            return Err(HandshakeError::TimestampReplayed);
+        }
         hash = HASH(&[&hash, initiation.encrypted_timestamp]);
 
         // (Erpriv, Erpub) := DH-Generate()
@@ -239,7 +307,7 @@ impl Handshake {
         let msg = &mut buf[..HANDSHAKE_RESPONSE_LEN];
         msg[0] = MSG_HANDSHAKE_RESPONSE;
         msg[1..R_OFF_SENDER].fill(0); // reserved
-        msg[R_OFF_SENDER..R_OFF_RECEIVER].copy_from_slice(&self.local_index.to_le_bytes());
+        msg[R_OFF_SENDER..R_OFF_RECEIVER].copy_from_slice(&local_index.to_le_bytes());
         msg[R_OFF_RECEIVER..R_OFF_EPHEMERAL].copy_from_slice(&initiation.sender_index.to_le_bytes());
         msg[R_OFF_EPHEMERAL..R_OFF_EMPTY].copy_from_slice(&ephemeral_public);
         msg[R_OFF_EMPTY..R_OFF_MAC1].copy_from_slice(&encrypted_nothing);
@@ -248,22 +316,55 @@ impl Handshake {
         let mac1 = MAC(&mac1_key(&self.peer_static_public), &msg[..R_OFF_MAC1]);
         msg[R_OFF_MAC1..R_OFF_MAC2].copy_from_slice(&mac1);
 
-        // msg.mac2 := 0^16 without a fresh cookie (§5.4.4).
-        msg[R_OFF_MAC2..].fill(0);
+        // msg.mac2 := Mac(cookie, msg[..mac2]) with a cookie, else 0^16.
+        let now = Instant::now();
+        let mac2 = self.mac2(now, &msg[..R_OFF_MAC2]);
+        msg[R_OFF_MAC2..].copy_from_slice(&mac2);
+        self.last_sent_mac1 = Some(mac1);
 
-        self.ephemeral_private = Some(ephemeral_private);
-        self.chaining_key = Some(chaining_key);
-        self.hash = Some(hash);
-        self.last_started = Some(Instant::now());
+        // The responder's ephemeral key is not retained: `ephemeral_private`
+        // tracks *our* initiation awaiting a response, and we await nothing.
+        self.last_started = Some(now);
+        // The watermark advances only now: a message we did not fully accept
+        // must not block a genuine retry of the same timestamp.
+        self.last_timestamp = Some(timestamp);
 
         // (T_send, T_recv) := Kdf2(Cr, ε) — as responder, tau_2 sends.
         let (recv, send) = KDF2(&chaining_key, &[]);
-        Ok(Session::new(
-            self.local_index,
-            initiation.sender_index,
-            &send,
-            &recv,
-        ))
+        Ok(Session::new(local_index, initiation.sender_index, &send, &recv))
+    }
+
+    /// `msg.mac2`: `MAC(cookie, message)` when a fresh cookie is held, else
+    /// zero. Sending zero is correct, it simply invites a cookie reply (§5.4.4).
+    fn mac2(&self, now: Instant, message: &[u8]) -> [u8; MAC_LEN] {
+        match self.cookie {
+            Some(stored) if !stored.is_expired(now) => MAC_KEYED(&stored.cookie, message),
+            _ => [0u8; MAC_LEN],
+        }
+    }
+
+    /// Stores a cookie received from the peer, replacing any older one.
+    pub fn store_cookie(&mut self, cookie: cookie::Cookie, now: Instant) {
+        self.cookie = Some(StoredCookie {
+            cookie,
+            received_at: now,
+        });
+    }
+
+    /// True when we hold a cookie the peer will still accept.
+    pub fn has_fresh_cookie(&self, now: Instant) -> bool {
+        self.cookie.is_some_and(|stored| !stored.is_expired(now))
+    }
+
+    /// The `mac1` of the last message we built, needed to unwrap a cookie
+    /// reply. `None` before we have sent anything.
+    pub fn last_sent_mac1(&self) -> Option<&[u8; MAC_LEN]> {
+        self.last_sent_mac1.as_ref()
+    }
+
+    /// The index we claimed in the initiation awaiting a response.
+    pub fn pending_index(&self) -> Option<u32> {
+        self.pending_index
     }
 
     /// True while an initiation we sent is still awaiting a response.
@@ -272,7 +373,6 @@ impl Handshake {
     }
 
     /// Verifies a handshake response and derives the transport session (§5.4.5).
-    ///
     /// Consumes the pending initiation, on failure as well as success.
     pub fn consume_response(
         &mut self,
@@ -280,6 +380,11 @@ impl Handshake {
     ) -> Result<Session, HandshakeError> {
         let ephemeral_private = self
             .ephemeral_private
+            .take()
+            .ok_or(HandshakeError::NoInitiationInFlight)?;
+        // Consumed on failure too: the initiation in flight is spent either way.
+        let local_index = self
+            .pending_index
             .take()
             .ok_or(HandshakeError::NoInitiationInFlight)?;
 
@@ -310,25 +415,34 @@ impl Handshake {
         AEAD_DECRYPT(&key, 0, &hash, response.encrypted_nothing)
             .map_err(|_| HandshakeError::ResponseNotAuthentic)?;
 
-        // The response must be addressed to the initiation we sent.
-        if response.receiver_index != self.local_index {
-            return Err(HandshakeError::WrongPeer);
+        // The response must be addressed to the initiation we sent. It already
+        // authenticated, so a mismatch is a stale response, not a forgery.
+        if response.receiver_index != local_index {
+            return Err(HandshakeError::ResponseNotForUs);
         }
 
         // (T_send, T_recv) := Kdf2(Cr, ε) — as initiator, tau_1 sends.
         let (send, recv) = KDF2(&chaining_key, &[]);
-        Ok(Session::new(
-            self.local_index,
-            response.sender_index,
-            &send,
-            &recv,
-        ))
+        Ok(Session::new(local_index, response.sender_index, &send, &recv))
+    }
+}
+
+/// Hand-rolled so the raw key material does not outlive the handshake.
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        self.static_private.fill(0);
+        if let Some(psk) = self.preshared_key.as_mut() {
+            psk.fill(0);
+        }
+        if let Some(key) = self.chaining_key.as_mut() {
+            key.fill(0);
+        }
     }
 }
 
 impl Default for Handshake {
     fn default() -> Self {
-        Self::new([0; 32], [0; 32], None, 0)
+        Self::new([0; 32], [0; 32], None)
     }
 }
 
@@ -338,7 +452,7 @@ mod tests {
     use crate::protocol::packet::Packet;
 
     fn handshake(peer_static_public: [u8; 32]) -> Handshake {
-        Handshake::new([7u8; 32], peer_static_public, None, 1)
+        Handshake::new([7u8; 32], peer_static_public, None)
     }
 
     #[test]
@@ -346,12 +460,13 @@ mod tests {
         let mut hs = handshake([9u8; 32]);
         let mut buf = [0u8; HANDSHAKE_INIT_LEN];
 
-        let written = hs.format_handshake_init(&mut buf).unwrap();
+        let written = hs.format_handshake_init(&mut buf, 1).unwrap();
         assert_eq!(written, HANDSHAKE_INIT_LEN);
         assert_eq!(buf[0], MSG_HANDSHAKE_INITIATION);
         // Reserved bytes must be zero.
         assert_eq!(&buf[1..4], &[0, 0, 0]);
-        // Sender index is ours.
+        // The sender index is the one the device's allocator supplied, so the
+        // message and the claim can never disagree.
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 1);
         // mac2 is zero without a cookie.
         assert_eq!(&buf[OFF_MAC2..], &[0u8; 16]);
@@ -360,14 +475,13 @@ mod tests {
 
     #[test]
     fn a_low_order_peer_key_fails_instead_of_panicking() {
-        // The all-zero public key is a low-order point: X25519 agreement with
-        // it yields an all-zero shared secret, which aws-lc-rs refuses. This is
-        // the failure `HandshakeError` exists for, and it is peer-triggerable.
+        // The all-zero key is a low-order point: X25519 with it yields an
+        // all-zero secret, which aws-lc-rs refuses. Peer-triggerable.
         let mut hs = handshake([0u8; 32]);
         let mut buf = [0u8; HANDSHAKE_INIT_LEN];
 
         assert_eq!(
-            hs.format_handshake_init(&mut buf).unwrap_err(),
+            hs.format_handshake_init(&mut buf, 1).unwrap_err(),
             HandshakeError::Dh(DhError::InvalidPeerKey)
         );
     }
@@ -379,8 +493,24 @@ mod tests {
         let mut hs = handshake([0u8; 32]);
         let mut buf = [0u8; HANDSHAKE_INIT_LEN];
 
-        assert!(hs.format_handshake_init(&mut buf).is_err());
+        assert!(hs.format_handshake_init(&mut buf, 1).is_err());
         assert!(!hs.has_pending_response());
+    }
+
+    #[test]
+    fn answering_an_initiation_does_not_leave_a_pending_response() {
+        // The responder awaits nothing, so it must stay free to initiate its
+        // own handshake later; otherwise it can never rekey.
+        let (mut initiator, mut responder) = peer_pair();
+        let mut init = [0u8; HANDSHAKE_INIT_LEN];
+        initiator.format_handshake_init(&mut init, 0x0a0b_0c0d).unwrap();
+
+        let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
+        responder
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x1122_3344)
+            .unwrap();
+
+        assert!(!responder.has_pending_response());
     }
 
     /// A real initiator/responder pair with matching static keys. Returns
@@ -392,8 +522,8 @@ mod tests {
         let initiator_public = DH_PUBKEY(&DH_PRIVATE(&initiator_private));
         let responder_public = DH_PUBKEY(&DH_PRIVATE(&responder_private));
 
-        let initiator = Handshake::new(initiator_private, responder_public, None, 1);
-        let responder = Handshake::new(responder_private, initiator_public, None, 2);
+        let initiator = Handshake::new(initiator_private, responder_public, None);
+        let responder = Handshake::new(responder_private, initiator_public, None);
         (initiator, responder)
     }
 
@@ -409,21 +539,22 @@ mod tests {
         let (mut initiator, mut responder) = peer_pair();
 
         let mut init = [0u8; HANDSHAKE_INIT_LEN];
-        initiator.format_handshake_init(&mut init).unwrap();
+        initiator.format_handshake_init(&mut init, 0x0a0b_0c0d).unwrap();
 
         let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
         let session = responder
-            .format_handshake_response(&mut response, &parse_initiation(&init))
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x1122_3344)
             .unwrap();
 
         // The responder's session reads the initiator's index and writes to ours.
-        assert_eq!(session.remote_index, 1);
+        assert_eq!(session.remote_index, 0x0a0b_0c0d);
+        assert_eq!(session.local_id, 0x1122_3344, "the response must claim our index");
         assert_eq!(response[0], MSG_HANDSHAKE_RESPONSE);
         assert_eq!(&response[1..4], &[0, 0, 0]);
-        // Sender is the responder, receiver is the initiator's index.
+        // Sender is the responder's own index, receiver is the initiator's.
         assert_eq!(
             u32::from_le_bytes(response[R_OFF_SENDER..R_OFF_RECEIVER].try_into().unwrap()),
-            2
+            0x1122_3344
         );
         assert_eq!(
             u32::from_le_bytes(
@@ -431,7 +562,7 @@ mod tests {
                     .try_into()
                     .unwrap()
             ),
-            1
+            0x0a0b_0c0d
         );
         assert_eq!(&response[R_OFF_MAC2..], &[0u8; 16]);
     }
@@ -441,37 +572,66 @@ mod tests {
         let (mut initiator, mut responder) = peer_pair();
 
         let mut init = [0u8; HANDSHAKE_INIT_LEN];
-        initiator.format_handshake_init(&mut init).unwrap();
+        initiator.format_handshake_init(&mut init, 0x0a0b_0c0d).unwrap();
 
         // Flip a byte inside encrypted_static; the AEAD tag must reject it.
         init[OFF_STATIC] ^= 0x01;
 
         let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
         let error = responder
-            .format_handshake_response(&mut response, &parse_initiation(&init))
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x1122_3344)
             .err()
             .expect("a tampered initiation must not be answered");
         assert_eq!(error, HandshakeError::InitiationNotAuthentic);
     }
 
     #[test]
-    fn an_initiation_for_another_peer_is_reported_as_wrong_peer() {
+    fn an_initiation_for_another_peer_names_the_peer_it_was_built_for() {
         let (mut initiator, _responder) = peer_pair();
 
         let mut init = [0u8; HANDSHAKE_INIT_LEN];
-        initiator.format_handshake_init(&mut init).unwrap();
+        initiator.format_handshake_init(&mut init, 0x0a0b_0c0d).unwrap();
 
         // A responder configured for a *different* initiator static key: the
         // ciphertext authenticates, but the claimed static is not ours.
         let stranger = DH_PUBKEY(&DH_PRIVATE(&[0x33u8; 32]));
-        let mut other = Handshake::new([0x22u8; 32], stranger, None, 2);
+        let mut other = Handshake::new([0x22u8; 32], stranger, None);
 
         let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
         let error = other
-            .format_handshake_response(&mut response, &parse_initiation(&init))
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x1122_3344)
             .err()
             .expect("an initiation for another peer must not be answered");
-        assert_eq!(error, HandshakeError::WrongPeer);
+        assert_eq!(error, HandshakeError::InitiationForAnotherPeer);
+    }
+
+    /// A response that authenticates but answers another initiation is stale,
+    /// not forged, and must be reported that way.
+    #[test]
+    fn a_response_for_another_initiation_is_not_a_forgery() {
+        let (mut initiator, mut responder) = peer_pair();
+
+        let mut init = [0u8; HANDSHAKE_INIT_LEN];
+        initiator.format_handshake_init(&mut init, 0x0a0b_0c0d).unwrap();
+
+        let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
+        responder
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x1122_3344)
+            .unwrap();
+
+        // Retarget the receiver index; `encrypted_nothing` still verifies.
+        let genuine = u32::from_le_bytes(response[R_OFF_RECEIVER..R_OFF_EPHEMERAL].try_into().unwrap());
+        response[R_OFF_RECEIVER..R_OFF_EPHEMERAL]
+            .copy_from_slice(&(genuine + 1).to_le_bytes());
+
+        let parsed = match Packet::parse(&response).unwrap() {
+            Packet::HandshakeResponse(response) => response,
+            other => panic!("expected a response, got {other:?}"),
+        };
+        match initiator.consume_response(&parsed) {
+            Ok(_) => panic!("a response for another initiation must not be consumed"),
+            Err(error) => assert_eq!(error, HandshakeError::ResponseNotForUs),
+        }
     }
 
     #[test]
@@ -479,7 +639,7 @@ mod tests {
         let (mut initiator, mut responder) = peer_pair();
 
         let mut init = [0u8; HANDSHAKE_INIT_LEN];
-        initiator.format_handshake_init(&mut init).unwrap();
+        initiator.format_handshake_init(&mut init, 0x0a0b_0c0d).unwrap();
 
         // Corrupt encrypted_timestamp only; encrypted_static stays valid, so
         // the failure must be attributed to the timestamp step, not the first.
@@ -487,9 +647,48 @@ mod tests {
 
         let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
         let error = responder
-            .format_handshake_response(&mut response, &parse_initiation(&init))
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x1122_3344)
             .err()
             .expect("a tampered timestamp must not be answered");
         assert_eq!(error, HandshakeError::TimestampNotAuthentic);
     }
+
+    /// The replay defence: a captured initiation presented again must not mint
+    /// another session, even though every MAC and AEAD tag still verifies.
+    #[test]
+    fn a_replayed_initiation_is_refused() {
+        let (mut initiator, mut responder) = peer_pair();
+
+        let mut init = [0u8; HANDSHAKE_INIT_LEN];
+        initiator.format_handshake_init(&mut init, 0x0a0b_0c0d).unwrap();
+
+        let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
+        responder
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x1122_3344)
+            .expect("the genuine initiation is answered");
+
+        // The very same bytes again: authentic, but not newer.
+        let error = responder
+            .format_handshake_response(&mut response, &parse_initiation(&init), 0x5566_7788)
+            .err()
+            .expect("a replayed initiation must not be answered");
+        assert_eq!(error, HandshakeError::TimestampReplayed);
+    }
+
+    /// The watermark must not overreach: a fresh initiation after an accepted
+    /// one is still answered, even if the clock ticks close together.
+    #[test]
+    fn a_fresh_initiation_after_an_accepted_one_is_still_answered() {
+        let (mut initiator, mut responder) = peer_pair();
+
+        for index in [0x0a0b_0c0du32, 0x1122_3344] {
+            let mut init = [0u8; HANDSHAKE_INIT_LEN];
+            initiator.format_handshake_init(&mut init, index).unwrap();
+            let mut response = [0u8; HANDSHAKE_RESPONSE_LEN];
+            responder
+                .format_handshake_response(&mut response, &parse_initiation(&init), 0x5566_7788)
+                .expect("a strictly newer initiation must be answered");
+        }
+    }
 }
+

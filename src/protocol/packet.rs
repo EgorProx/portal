@@ -24,12 +24,20 @@ pub enum WireGuardError {
     CounterTooOld,
     /// The sending counter reached `REJECT_AFTER_MESSAGES`.
     CounterExhausted,
-    /// A handshake message did not authenticate: forged, corrupt, or built for
-    /// a different peer.
+    /// A handshake did not authenticate: forged, corrupt, or for another peer.
     HandshakeNotAuthentic,
+    /// A handshake message was replayed: its timestamp is not newer than the
+    /// last accepted from that peer.
+    HandshakeReplayed,
     /// The handshake could not be processed: a Diffie-Hellman step was refused,
     /// so no key can be agreed with this peer.
     HandshakeKeyAgreementFailed,
+    /// The transport session is older than `REJECT_AFTER_TIME` and must be
+    /// replaced before it carries traffic again.
+    SessionExpired,
+    /// A transport-data packet was handed to `Packet::parse`, which cannot
+    /// borrow its payload mutably; use `Packet::parse_mut` instead.
+    Unsupported,
 }
 
 impl From<crate::protocol::handshake::HandshakeError> for WireGuardError {
@@ -37,11 +45,16 @@ impl From<crate::protocol::handshake::HandshakeError> for WireGuardError {
         use crate::protocol::handshake::HandshakeError;
         match error {
             HandshakeError::Dh(_) => Self::HandshakeKeyAgreementFailed,
-            HandshakeError::NoInitiationInFlight => Self::HandshakeKeyAgreementFailed,
+            // Not an attack: we sent no initiation, or the peer answered a
+            // different one. Reported plainly rather than as a forgery.
+            HandshakeError::NoInitiationInFlight | HandshakeError::ResponseNotForUs => {
+                Self::InvalidPacket
+            }
             HandshakeError::InitiationNotAuthentic
-            | HandshakeError::WrongPeer
+            | HandshakeError::InitiationForAnotherPeer
             | HandshakeError::TimestampNotAuthentic
             | HandshakeError::ResponseNotAuthentic => Self::HandshakeNotAuthentic,
+            HandshakeError::TimestampReplayed => Self::HandshakeReplayed,
         }
     }
 }
@@ -109,9 +122,8 @@ pub struct DataPacket<'a> {
 }
 
 impl<'a> Packet<'a> {
-    /// Parses a datagram the caller lets us modify in place. Only a data
-    /// packet needs that: its ciphertext is handed out as `&mut [u8]` so it can
-    /// be decrypted in the receive buffer without copying.
+    /// Parses a datagram the caller lets us modify in place: a data packet's
+    /// ciphertext is decrypted in the receive buffer without copying.
     pub fn parse_mut(src: &'a mut [u8]) -> Result<PacketMut<'a>, WireGuardError> {
         let packet_type = packet_type(src)?;
 
@@ -195,8 +207,8 @@ impl<'a> Packet<'a> {
     }
 
     /// Data packets need a mutable payload, so this immutable entry point
-    /// rejects them: callers on the receive path use `parse_mut` instead.
+    /// refuses them: callers on the receive path use `parse_mut` instead.
     fn parse_data(_src: &'a [u8]) -> Result<Self, WireGuardError> {
-        Err(WireGuardError::InvalidPacket)
+        Err(WireGuardError::Unsupported)
     }
 }
