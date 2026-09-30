@@ -1,43 +1,29 @@
-#[cfg(target_os = "linux")]
-#[path = "linux/event.rs"]
-pub mod event;
+use std::net::SocketAddr;
 
 #[cfg(target_os = "linux")]
-#[path = "linux/worker.rs"]
-pub mod worker;
-
-#[cfg(target_os = "linux")]
-#[path = "linux/socket.rs"]
-pub mod socket;
-
-#[cfg(target_os = "linux")]
-#[path = "linux/pipeline.rs"]
-pub mod pipeline;
-
-#[cfg(target_os = "linux")]
-#[path = "linux/dispatch.rs"]
-pub mod dispatch;
-
-#[cfg(target_os = "macos")]
-#[path = "macos/event.rs"]
-pub mod event;
-
-#[cfg(target_os = "macos")]
-#[path = "macos/event_loop.rs"]
-pub mod event_loop;
-
-#[cfg(target_os = "macos")]
-#[path = "macos/tun.rs"]
-pub mod tun;
-
+#[path = "linux/mod.rs"]
+mod imp;
 #[cfg(target_os = "windows")]
-#[path = "windows/event.rs"]
-pub mod event;
+compile_error!("The Windows platform backend is not implemented yet");
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+compile_error!("portal currently supports Linux only");
 
-#[cfg(target_os = "windows")]
-#[path = "windows/event_loop.rs"]
-pub mod event_loop;
+// Each backend exports concrete `PacketIo` and `WorkerIo` types. `PacketIo`
+// provides open, local_addr, create_worker, wait_packet, try_packet, send_udp,
+// write_tun, and wake_all with the same signatures. Selection is compile-time, so packet
+// processing has no trait object.
+#[cfg(target_os = "linux")]
+pub(crate) use imp::{PacketIo, WorkerIo};
 
-#[cfg(target_os = "windows")]
-#[path = "windows/tun.rs"]
-pub mod tun;
+/// Whether a packet came from the WireGuard UDP socket or virtual interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PacketSource {
+    Udp(SocketAddr),
+    Tun,
+}
+
+/// Metadata for a packet read into the worker's reusable buffer.
+pub(crate) struct ReceivedPacket {
+    pub source: PacketSource,
+    pub len: usize,
+}
