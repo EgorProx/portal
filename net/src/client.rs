@@ -103,20 +103,29 @@ impl CoordinatorClient {
         path: &str,
         body: Option<&impl Serialize>,
     ) -> Result<T, ClientError> {
-        let bytes = Zeroizing::new(self.send(method, path, body).await?);
+        let url = self
+            .base
+            .join(path)
+            .map_err(|_| ClientError::InvalidResponse)?;
+        self.request_url(method, url, body).await
+    }
+
+    async fn request_url<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&impl Serialize>,
+    ) -> Result<T, ClientError> {
+        let bytes = Zeroizing::new(self.send(method, url, body).await?);
         serde_json::from_slice(&bytes).map_err(|_| ClientError::InvalidResponse)
     }
 
     async fn send(
         &self,
         method: Method,
-        path: &str,
+        url: Url,
         body: Option<&impl Serialize>,
     ) -> Result<Vec<u8>, ClientError> {
-        let url = self
-            .base
-            .join(path)
-            .map_err(|_| ClientError::InvalidResponse)?;
         let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", self.token.as_str()))
             .map_err(|_| ClientError::InvalidResponse)?;
         auth.set_sensitive(true);
@@ -239,7 +248,9 @@ impl CoordinatorClient {
         Self::validate_id(id)?;
         self.send(
             Method::DELETE,
-            &format!("/api/v1/devices/{id}"),
+            self.base
+                .join(&format!("/api/v1/devices/{id}"))
+                .map_err(|_| ClientError::InvalidResponse)?,
             None::<&()>,
         )
         .await
@@ -325,16 +336,7 @@ impl CoordinatorClient {
                 .append_pair("generation", &map.generation)
                 .append_pair("wait_seconds", "25");
         }
-        self.request(
-            Method::GET,
-            &format!(
-                "{}{}",
-                url.path(),
-                url.query().map(|q| format!("?{q}")).unwrap_or_default()
-            ),
-            None::<&()>,
-        )
-        .await
+        self.request_url(Method::GET, url, None::<&()>).await
     }
 
     pub async fn endpoints(
@@ -347,6 +349,11 @@ impl CoordinatorClient {
             Some(&UpdateEndpoints { endpoints }),
         )
         .await
+    }
+
+    pub async fn publish_services(&self, services: &ServicePorts) -> Result<(), ClientError> {
+        self.request(Method::PUT, "/api/v1/device/services", Some(services))
+            .await
     }
 
     pub async fn publish_policy(
@@ -380,20 +387,13 @@ impl CoordinatorClient {
         id: &str,
         accept: bool,
     ) -> Result<Option<ConnectionInfo>, ClientError> {
-        if id.is_empty()
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(ClientError::InvalidResponse);
-        }
+        Self::validate_id(id)?;
+        let url = self
+            .base
+            .join(&format!("/api/v1/p2p/requests/{id}/response"))
+            .map_err(|_| ClientError::InvalidResponse)?;
         let body = self
-            .send(
-                Method::POST,
-                &format!("/api/v1/p2p/requests/{id}/response"),
-                Some(&RespondConnection { accept }),
-            )
+            .send(Method::POST, url, Some(&RespondConnection { accept }))
             .await?;
         if accept {
             serde_json::from_slice(&body)

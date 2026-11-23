@@ -3,6 +3,31 @@ use super::*;
 const PRESENCE_TIMEOUT_SECONDS: u64 = 90;
 
 impl Store {
+    pub fn publish_services(&mut self, credential: Credential, ports: ServicePorts) -> Result<()> {
+        portal_net::policy::validate_service_ports(&ports).map_err(Error::bad_request)?;
+        let own = authenticated_device(&self.connection, credential)?;
+        let timestamp = now() as u64;
+        // Live state belongs to this coordinator process and is never restored from disk.
+        self.services
+            .retain(|_, report| report.expires_at > timestamp);
+        let previous = self.services.get(&own.id);
+        if previous.map(|report| &report.ports) != (!ports.is_empty()).then_some(&ports) {
+            bump(&self.connection)?;
+        }
+        if ports.is_empty() {
+            self.services.remove(&own.id);
+        } else {
+            self.services.insert(
+                own.id,
+                ServiceAdvertisement {
+                    ports,
+                    expires_at: timestamp + SERVICE_TTL_SECONDS,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub fn network_map(
         &mut self,
         credential: Credential,
@@ -47,14 +72,13 @@ impl Store {
                     [&candidate.id],
                     |row| counter(row, 0),
                 )?;
-                if !incoming.tcp.is_empty()
-                    || incoming.terminal
-                    || incoming.files
-                    || !outgoing.tcp.is_empty()
-                    || outgoing.terminal
-                    || outgoing.files
-                {
+                if !incoming.is_empty() || !outgoing.is_empty() {
                     peers.push(Peer {
+                        services: self
+                            .services
+                            .get(&candidate.id)
+                            .filter(|report| report.expires_at > timestamp)
+                            .cloned(),
                         device: candidate,
                         online: last_seen > 0
                             && timestamp.saturating_sub(last_seen)
