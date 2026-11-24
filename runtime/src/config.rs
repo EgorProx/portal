@@ -1,8 +1,17 @@
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+use std::path::{Path, PathBuf};
 
 use portal::{AllowedIp, PeerKey};
 use zeroize::Zeroize;
+
+#[path = "file_service/config.rs"]
+mod file_service_config;
+#[path = "terminal/config.rs"]
+mod terminal_config;
+pub use file_service_config::FileServiceConfig;
+pub use terminal_config::TerminalConfig;
 
 /// Shared defaults for the CLI and file-based startup configuration.
 pub mod defaults {
@@ -25,6 +34,7 @@ pub mod defaults {
 
 /// Configuration for one foreground runtime instance.
 pub struct RuntimeConfig {
+    pub config_file: Option<PathBuf>,
     pub web_profile_file: Option<PathBuf>,
     pub coordinator: Option<ManagedConfig>,
     pub tun_name: String,
@@ -40,63 +50,6 @@ pub struct RuntimeConfig {
     pub api_token_file: PathBuf,
     pub terminal: TerminalConfig,
     pub files: FileServiceConfig,
-}
-
-/// WebDAV file service configuration. The service is bound only to Portal virtual addresses.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct FileServiceConfig {
-    pub enabled: bool,
-    pub listen_port: u16,
-    pub root_dir: PathBuf,
-    pub user: String,
-    pub read_only: bool,
-    pub max_connections: u16,
-    pub idle_timeout_seconds: u32,
-    pub max_file_size: u64,
-}
-
-impl Default for FileServiceConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            listen_port: 2223,
-            root_dir: "/srv/portal-files".into(),
-            user: "portal-files".into(),
-            read_only: true,
-            max_connections: 4,
-            idle_timeout_seconds: 900,
-            max_file_size: 10 * 1024 * 1024 * 1024,
-        }
-    }
-}
-
-/// SSH terminal service configuration. The service is supervised by Portal and
-/// binds only to the virtual addresses assigned by the coordinator.
-#[derive(Clone, serde::Deserialize, serde::Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct TerminalConfig {
-    pub enabled: bool,
-    pub listen_port: u16,
-    pub user: String,
-    pub authorized_keys_file: PathBuf,
-    pub host_key_dir: PathBuf,
-    pub max_sessions: u16,
-    pub idle_timeout_seconds: u32,
-}
-
-impl Default for TerminalConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            listen_port: 2222,
-            user: "portal".into(),
-            authorized_keys_file: "/etc/portal/authorized_keys".into(),
-            host_key_dir: "/etc/portal/ssh".into(),
-            max_sessions: 8,
-            idle_timeout_seconds: 900,
-        }
-    }
 }
 
 /// Persistent managed-mode configuration. Relative paths resolve beside this file.
@@ -206,31 +159,8 @@ impl FileConfig {
         if config.handshake_rate_limit == Some(0) {
             return Err("handshake_rate_limit must be greater than zero".into());
         }
-        if config.terminal.listen_port == 0
-            || config.terminal.max_sessions == 0
-            || config.terminal.max_sessions > 256
-            || config.terminal.idle_timeout_seconds == 0
-            || config.terminal.user.trim().is_empty()
-            || config.terminal.user.chars().any(char::is_control)
-        {
-            return Err("invalid terminal configuration".into());
-        }
-        if config.files.enabled
-            && (config.files.listen_port == 0
-                || config.files.max_connections == 0
-                || config.files.idle_timeout_seconds == 0
-                || config.files.max_file_size == 0
-                || config.files.root_dir.as_os_str().is_empty()
-                || !config.files.root_dir.is_absolute()
-                || config.files.user.trim().is_empty()
-                || config
-                    .files
-                    .user
-                    .chars()
-                    .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))))
-        {
-            return Err("invalid file service configuration".into());
-        }
+        config.terminal.validate()?;
+        config.files.validate()?;
         if config.coordinator.device_name.trim().is_empty()
             || config.coordinator.device_name.len() > 128
             || config.coordinator.device_name.chars().any(char::is_control)
@@ -276,6 +206,7 @@ impl FileConfig {
 
     pub fn into_runtime(self, private_key: SecretKey) -> RuntimeConfig {
         RuntimeConfig {
+            config_file: None,
             web_profile_file: Some(self.private_key_file.with_extension("profile.json")),
             coordinator: Some(self.coordinator),
             tun_name: self.tun_name,
@@ -292,6 +223,45 @@ impl FileConfig {
             terminal: self.terminal,
             files: self.files,
         }
+    }
+
+    pub(crate) fn save_file_root(path: &Path, root: &Path) -> Result<(), String> {
+        let result = (|| {
+            // Write through an existing config symlink so its target and relative paths stay intact.
+            let path = path.canonicalize()?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("ожидался обычный файл конфигурации"));
+            }
+            let mut config: serde_json::Value = serde_json::from_reader(file)?;
+            let files = config
+                .get_mut("files")
+                .and_then(serde_json::Value::as_object_mut)
+                .filter(|files| {
+                    files.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+                })
+                .ok_or_else(|| std::io::Error::other("файловый сервис отключён в конфигурации"))?;
+            files.insert("root_dir".into(), serde_json::to_value(root)?);
+
+            let mut temp =
+                tempfile::NamedTempFile::new_in(path.parent().expect("config directory"))?;
+            serde_json::to_writer_pretty(&mut temp, &config)?;
+            temp.write_all(b"\n")?;
+            let temp_metadata = temp.as_file().metadata()?;
+            if (temp_metadata.uid(), temp_metadata.gid()) != (metadata.uid(), metadata.gid()) {
+                fchown(temp.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
+            }
+            temp.as_file().set_permissions(metadata.permissions())?;
+            temp.as_file().sync_all()?;
+            temp.persist(path)?;
+            Ok::<(), std::io::Error>(())
+        })();
+        result.map_err(|error| format!("Не удалось сохранить папку обмена: {error}"))
     }
 }
 

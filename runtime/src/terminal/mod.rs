@@ -1,11 +1,13 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::IpAddr;
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::TerminalConfig;
+use crate::services::NetworkService;
+use portal_net::model::TERMINAL_SERVICE;
 
 /// Owns the foreground OpenSSH process used by the first terminal iteration.
 pub(crate) struct TerminalSupervisor {
@@ -14,9 +16,24 @@ pub(crate) struct TerminalSupervisor {
     config_file: PathBuf,
     last_exit: Option<String>,
     restart_after: Option<Instant>,
+    ready: bool,
+}
+
+pub(crate) fn register(services: &mut crate::services::Services, config: TerminalConfig) {
+    if config.enabled {
+        services.register(TerminalSupervisor::new(config));
+    }
 }
 
 impl TerminalSupervisor {
+    pub(crate) fn snapshot(&self) -> crate::snapshot::Terminal {
+        crate::snapshot::Terminal {
+            service: self.snapshot_status(),
+            user: self.user().to_owned(),
+            last_exit: self.last_exit().map(str::to_owned),
+        }
+    }
+
     pub(crate) fn new(config: TerminalConfig) -> Self {
         let config_file = config.host_key_dir.join("sshd_config");
         Self {
@@ -25,12 +42,15 @@ impl TerminalSupervisor {
             config_file,
             last_exit: None,
             restart_after: None,
+            ready: false,
         }
     }
 
     pub(crate) fn status(&self) -> &'static str {
-        if self.child.is_some() {
+        if self.ready {
             "running"
+        } else if self.child.is_some() {
+            "starting"
         } else if self.last_exit.is_some() {
             "failed"
         } else {
@@ -48,7 +68,7 @@ impl TerminalSupervisor {
         self.last_exit.as_deref()
     }
 
-    pub(crate) fn reconcile(&mut self, addresses: &[String]) -> Result<(), String> {
+    fn run(&mut self, addresses: &[IpAddr]) -> Result<(), String> {
         if !self.config.enabled || addresses.is_empty() {
             return Ok(());
         }
@@ -57,10 +77,22 @@ impl TerminalSupervisor {
                 .try_wait()
                 .map_err(|e| format!("could not inspect sshd: {e}"))?
             {
-                None => return Ok(()),
+                None => {
+                    if !self.ready {
+                        self.ready = addresses.iter().all(|&address| {
+                            TcpStream::connect_timeout(
+                                &SocketAddr::new(address, self.config.listen_port),
+                                Duration::from_millis(25),
+                            )
+                            .is_ok()
+                        });
+                    }
+                    return Ok(());
+                }
                 Some(status) => {
                     self.last_exit = Some(status.to_string());
                     self.child = None;
+                    self.ready = false;
                     self.restart_after = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
@@ -69,7 +101,12 @@ impl TerminalSupervisor {
             return Ok(());
         }
         self.prepare_config(addresses)?;
-        let check = Command::new("sshd")
+        // OpenSSH requires an absolute executable path when starting the daemon.
+        let sshd = ["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd", "/bin/sshd"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .ok_or("sshd is unavailable: system executable not found")?;
+        let check = Command::new(sshd)
             .args(["-t", "-f"])
             .arg(&self.config_file)
             .output()
@@ -80,7 +117,7 @@ impl TerminalSupervisor {
                 String::from_utf8_lossy(&check.stderr).trim()
             ));
         }
-        let child = Command::new("sshd")
+        let child = Command::new(sshd)
             .args(["-D", "-e", "-f"])
             .arg(&self.config_file)
             .stdin(Stdio::null())
@@ -94,7 +131,7 @@ impl TerminalSupervisor {
         Ok(())
     }
 
-    fn prepare_config(&self, addresses: &[String]) -> Result<(), String> {
+    fn prepare_config(&self, addresses: &[IpAddr]) -> Result<(), String> {
         validate_user(&self.config.user)?;
         fs::create_dir_all(&self.config.host_key_dir)
             .map_err(|e| format!("could not create SSH host-key directory: {e}"))?;
@@ -132,15 +169,12 @@ impl TerminalSupervisor {
         }
         let authorized = self.config.authorized_keys_file.display();
         let mut text = String::new();
-        for address in addresses {
-            let ip: IpAddr = address
-                .parse()
-                .map_err(|_| format!("invalid terminal address `{address}`"))?;
+        for ip in addresses {
             text.push_str("ListenAddress ");
             if ip.is_ipv6() {
                 text.push('[');
             }
-            text.push_str(address);
+            text.push_str(&ip.to_string());
             if ip.is_ipv6() {
                 text.push(']');
             }
@@ -174,6 +208,7 @@ impl TerminalSupervisor {
     }
 
     pub(crate) fn shutdown(&mut self) -> Result<(), String> {
+        self.ready = false;
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -198,13 +233,47 @@ impl TerminalSupervisor {
     }
 }
 
-fn validate_user(user: &str) -> Result<(), String> {
-    if user.is_empty()
-        || user.len() > 32
-        || user
+impl NetworkService for TerminalSupervisor {
+    fn id(&self) -> &'static str {
+        TERMINAL_SERVICE
+    }
+
+    fn port(&self) -> u16 {
+        self.listen_port()
+    }
+
+    fn ready(&self) -> bool {
+        self.ready
+    }
+
+    fn status(&self) -> &'static str {
+        TerminalSupervisor::status(self)
+    }
+
+    fn reconcile(&mut self, addresses: &[IpAddr]) -> Result<(), String> {
+        let result = self.run(addresses);
+        if let Err(error) = &result {
+            self.ready = false;
+            self.last_exit = Some(error.clone());
+        }
+        result
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        self.shutdown()
+    }
+}
+
+pub(crate) fn valid_user_name(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 32
+        && user
             .bytes()
-            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
-    {
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+fn validate_user(user: &str) -> Result<(), String> {
+    if !valid_user_name(user) {
         return Err("terminal user must be a simple system account name".into());
     }
     let status = Command::new("id")
@@ -218,3 +287,5 @@ fn validate_user(user: &str) -> Result<(), String> {
 }
 
 pub(crate) mod session;
+
+pub(crate) mod api;

@@ -5,15 +5,20 @@ mod config;
 mod file_service;
 #[cfg(target_os = "linux")]
 mod managed;
+pub mod management;
 mod platform;
 #[cfg(target_os = "linux")]
 mod private_file;
 #[cfg(target_os = "linux")]
 mod runtime;
 #[cfg(target_os = "linux")]
+mod services;
+#[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod terminal;
+#[cfg(all(test, target_os = "linux"))]
+mod test_support;
 #[cfg(target_os = "linux")]
 mod web_account;
 

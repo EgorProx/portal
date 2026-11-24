@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::any;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -15,26 +15,50 @@ use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
 
 use crate::FileServiceConfig;
+use crate::services::NetworkService;
+use portal_net::model::FILE_SERVICE;
 
 const MAX_XML_BYTES: usize = 256 * 1024;
 
-#[derive(Clone)]
-struct ServiceState {
-    config: FileServiceConfig,
+fn validate_root(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("Введите абсолютный путь к папке на этом устройстве".into());
+    }
+    let inaccessible = |error| format!("Папка недоступна: {error}");
+    let root = path.canonicalize().map_err(inaccessible)?;
+    if root.parent().is_none() {
+        return Err("Выберите отдельную папку, отличную от корня файловой системы".into());
+    }
+    std::fs::read_dir(&root).map_err(inaccessible)?;
+    Ok(root)
 }
 
 pub(crate) struct FileServiceSupervisor {
-    config: FileServiceConfig,
+    config: watch::Sender<Arc<FileServiceConfig>>,
     tasks: Vec<JoinHandle<()>>,
     shutdown: Option<watch::Sender<bool>>,
     bound: Vec<std::net::IpAddr>,
     last_error: Option<String>,
 }
 
+pub(crate) fn register(services: &mut crate::services::Services, config: FileServiceConfig) {
+    if config.enabled {
+        services.register(FileServiceSupervisor::new(config));
+    }
+}
+
 impl FileServiceSupervisor {
+    pub(crate) fn snapshot(&self) -> crate::snapshot::FileService {
+        crate::snapshot::FileService {
+            service: self.snapshot_status(),
+            read_only: self.read_only(),
+            last_error: self.last_error().map(str::to_owned),
+        }
+    }
+
     pub(crate) fn new(config: FileServiceConfig) -> Self {
         Self {
-            config,
+            config: watch::Sender::new(Arc::new(config)),
             tasks: Vec::new(),
             shutdown: None,
             bound: Vec::new(),
@@ -43,66 +67,81 @@ impl FileServiceSupervisor {
     }
 
     pub(crate) fn listen_port(&self) -> u16 {
-        self.config.listen_port
+        self.config.borrow().listen_port
     }
     pub(crate) fn read_only(&self) -> bool {
-        self.config.read_only
+        self.config.borrow().read_only
+    }
+    pub(crate) fn root_dir(&self) -> PathBuf {
+        self.config.borrow().root_dir.clone()
+    }
+    pub(crate) fn set_root_dir(&self, config_file: &Path, path: &Path) -> Result<PathBuf, String> {
+        let root = validate_root(path)?;
+        crate::FileConfig::save_file_root(config_file, &root)?;
+        self.config
+            .send_modify(|config| Arc::make_mut(config).root_dir = root.clone());
+        Ok(root)
     }
     pub(crate) fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
     }
     pub(crate) fn status(&self) -> &'static str {
-        if !self.config.root_dir.is_dir() {
+        if self.last_error.is_some() || !self.config.borrow().root_dir.is_dir() {
             return "error";
         }
         if self.tasks.is_empty() {
             "starting"
+        } else if !self.ready() {
+            "error"
         } else {
             "connected"
         }
     }
 
-    pub(crate) fn reconcile(&mut self, addresses: &[std::net::IpAddr]) -> Result<(), String> {
-        if addresses.is_empty() || self.bound == addresses {
+    fn bind(&mut self, addresses: &[std::net::IpAddr]) -> Result<(), String> {
+        if self.bound == addresses && self.ready() {
             return Ok(());
         }
         self.stop();
-        if !self.config.root_dir.is_dir() {
-            let message = format!(
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let config = self.config.borrow();
+        if !config.root_dir.is_dir() {
+            return Err(format!(
                 "file service root does not exist: {}",
-                self.config.root_dir.display()
-            );
-            self.last_error = Some(message.clone());
-            return Err(message);
+                config.root_dir.display()
+            ));
         }
         let (shutdown, _) = watch::channel(false);
-        let state = Arc::new(ServiceState {
-            config: self.config.clone(),
-        });
-        let mut tasks = Vec::new();
+        let mut listeners = Vec::new();
         for address in addresses {
             let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(
                 *address,
-                self.config.listen_port,
+                config.listen_port,
             ))
             .map_err(|e| {
                 format!(
                     "could not bind file service on {address}:{}: {e}",
-                    self.config.listen_port
+                    config.listen_port
                 )
             })?;
             listener.set_nonblocking(true).map_err(|e| e.to_string())?;
             let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
-            tasks.push(tokio::spawn(serve_listener(
-                listener,
-                state.clone(),
-                shutdown.subscribe(),
-            )));
+            listeners.push(listener);
         }
+        self.tasks = listeners
+            .into_iter()
+            .map(|listener| {
+                tokio::spawn(serve_listener(
+                    listener,
+                    self.config.subscribe(),
+                    shutdown.subscribe(),
+                ))
+            })
+            .collect();
         self.shutdown = Some(shutdown);
-        self.tasks = tasks;
         self.bound = addresses.to_vec();
-        self.last_error = None;
         Ok(())
     }
 
@@ -117,6 +156,37 @@ impl FileServiceSupervisor {
     }
 }
 
+impl NetworkService for FileServiceSupervisor {
+    fn id(&self) -> &'static str {
+        FILE_SERVICE
+    }
+
+    fn port(&self) -> u16 {
+        self.listen_port()
+    }
+
+    fn ready(&self) -> bool {
+        !self.tasks.is_empty()
+            && self.tasks.iter().all(|task| !task.is_finished())
+            && self.config.borrow().root_dir.is_dir()
+    }
+
+    fn status(&self) -> &'static str {
+        FileServiceSupervisor::status(self)
+    }
+
+    fn reconcile(&mut self, addresses: &[std::net::IpAddr]) -> Result<(), String> {
+        let result = self.bind(addresses);
+        self.last_error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        FileServiceSupervisor::stop(self);
+        Ok(())
+    }
+}
+
 impl Drop for FileServiceSupervisor {
     fn drop(&mut self) {
         self.stop();
@@ -125,12 +195,13 @@ impl Drop for FileServiceSupervisor {
 
 async fn serve_listener(
     listener: TcpListener,
-    state: Arc<ServiceState>,
+    config: watch::Receiver<Arc<FileServiceConfig>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let app = Router::new()
-        .route("/{*path}", any(webdav))
-        .with_state(state);
+    // Router в axum 0.7 не принимает синтаксис /{*path} (это axum 0.8).
+    // fallback ловит любой путь и работает в обеих версиях: разбор пути всё
+    // равно делает сам обработчик через request.uri().path().
+    let app = Router::new().fallback(any(webdav)).with_state(config);
     let _ = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown.wait_for(|closed| *closed).await;
@@ -138,54 +209,75 @@ async fn serve_listener(
         .await;
 }
 
+#[derive(Clone, Copy)]
+enum DavMethod {
+    Options,
+    Propfind,
+    Get,
+    Head,
+    Put,
+    Mkcol,
+    Move,
+    Delete,
+}
+
+const DAV_METHODS: [(&str, DavMethod, bool); 8] = [
+    ("OPTIONS", DavMethod::Options, false),
+    ("PROPFIND", DavMethod::Propfind, false),
+    ("GET", DavMethod::Get, false),
+    ("HEAD", DavMethod::Head, false),
+    ("PUT", DavMethod::Put, true),
+    ("MKCOL", DavMethod::Mkcol, true),
+    ("MOVE", DavMethod::Move, true),
+    ("DELETE", DavMethod::Delete, true),
+];
+
 async fn webdav(
-    axum::extract::State(state): axum::extract::State<Arc<ServiceState>>,
+    axum::extract::State(config): axum::extract::State<watch::Receiver<Arc<FileServiceConfig>>>,
     request: Request,
 ) -> Response {
+    // Keep a single configuration for the lifetime of this request, including MOVE.
+    let config = config.borrow().clone();
     let path = match request_path(request.uri().path()) {
         Ok(path) => path,
         Err(response) => return response,
     };
-    let target = match safe_path(&state.config.root_dir, &path) {
+    let target = match safe_path(&config.root_dir, &path) {
         Ok(target) => target,
         Err(response) => return response,
     };
-    let method = request.method().clone();
+    let Some((_, method, writes)) = DAV_METHODS
+        .iter()
+        .find(|(name, _, _)| *name == request.method().as_str())
+    else {
+        return response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", []);
+    };
+    if *writes && config.read_only {
+        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
+    }
     match method {
-        Method::OPTIONS => response(
-            StatusCode::NO_CONTENT,
-            "",
-            [
-                (
-                    "allow",
-                    "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, MOVE, DELETE",
-                ),
-                ("dav", "1"),
-            ],
-        ),
-        _ if method.as_str() == "PROPFIND" => propfind(&target, &path, request.headers()).await,
-        Method::GET | Method::HEAD => {
+        DavMethod::Options => {
+            let allowed = DAV_METHODS.map(|(name, _, _)| name).join(", ");
+            response(
+                StatusCode::NO_CONTENT,
+                "",
+                [("allow", allowed.as_str()), ("dav", "1")],
+            )
+        }
+        DavMethod::Propfind => propfind(&target, &path, request.headers()).await,
+        DavMethod::Get | DavMethod::Head => {
             get_file(
                 &target,
                 request.headers(),
-                method == Method::HEAD,
-                state.config.max_file_size,
+                matches!(method, DavMethod::Head),
+                config.max_file_size,
             )
             .await
         }
-        Method::PUT => put_file(&target, request, &state.config).await,
-        _ if method.as_str() == "MKCOL" => mutate_dir(&target, &state.config, true).await,
-        Method::DELETE => delete_entry(&target, &state.config).await,
-        _ if method.as_str() == "MOVE" => {
-            move_entry(
-                &target,
-                request.headers(),
-                &state.config.root_dir,
-                &state.config,
-            )
-            .await
-        }
-        _ => response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed", []),
+        DavMethod::Put => put_file(&target, request, config.max_file_size).await,
+        DavMethod::Mkcol => create_dir(&target).await,
+        DavMethod::Delete => delete_entry(&target).await,
+        DavMethod::Move => move_entry(&target, request.headers(), &config.root_dir).await,
     }
 }
 
@@ -338,58 +430,56 @@ fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
     (start <= end && start < size).then_some((start, end - start + 1))
 }
 
-async fn put_file(target: &Path, request: Request, config: &FileServiceConfig) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
+async fn put_file(target: &Path, request: Request, max_size: u64) -> Response {
     if let Some(parent) = target.parent() {
         if tokio::fs::create_dir_all(parent).await.is_err() {
             return response(StatusCode::CONFLICT, "parent directory unavailable", []);
         }
     }
     let temporary = target.with_extension(format!("portal-upload-{}", rand::random::<u64>()));
-    let mut file = match tokio::fs::File::create(&temporary).await {
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .await
+    {
         Ok(value) => value,
         Err(_) => return response(StatusCode::FORBIDDEN, "cannot create file", []),
     };
-    let mut size = 0u64;
-    let mut stream = http_body_util::BodyExt::into_data_stream(request.into_body());
-    use futures_util::StreamExt;
-    while let Some(chunk) = stream.next().await {
-        let chunk: Bytes = match chunk {
-            Ok(value) => value,
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&temporary).await;
-                return response(StatusCode::BAD_REQUEST, "upload failed", []);
+    let result = async {
+        let mut size = 0u64;
+        let mut stream = http_body_util::BodyExt::into_data_stream(request.into_body());
+        use futures_util::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            let chunk: Bytes = chunk.map_err(|_| (StatusCode::BAD_REQUEST, "upload failed"))?;
+            size = size.saturating_add(chunk.len() as u64);
+            if size > max_size || file.write_all(&chunk).await.is_err() {
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, "file is too large"));
             }
-        };
-        size = size.saturating_add(chunk.len() as u64);
-        if size > config.max_file_size || file.write_all(&chunk).await.is_err() {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return response(StatusCode::PAYLOAD_TOO_LARGE, "file is too large", []);
         }
+        let commit_error = (StatusCode::INSUFFICIENT_STORAGE, "cannot commit upload");
+        file.sync_all().await.map_err(|_| commit_error)?;
+        tokio::fs::rename(&temporary, target)
+            .await
+            .map_err(|_| commit_error)
     }
-    if file.sync_all().await.is_err() || tokio::fs::rename(&temporary, target).await.is_err() {
+    .await;
+    if let Err((status, message)) = result {
+        drop(file);
         let _ = tokio::fs::remove_file(&temporary).await;
-        return response(StatusCode::INSUFFICIENT_STORAGE, "cannot commit upload", []);
+        return response(status, message, []);
     }
     response(StatusCode::CREATED, "", [])
 }
 
-async fn mutate_dir(target: &Path, config: &FileServiceConfig, create: bool) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
-    if create && tokio::fs::create_dir(target).await.is_err() {
+async fn create_dir(target: &Path) -> Response {
+    if tokio::fs::create_dir(target).await.is_err() {
         return response(StatusCode::CONFLICT, "cannot create directory", []);
     }
     response(StatusCode::CREATED, "", [])
 }
 
-async fn delete_entry(target: &Path, config: &FileServiceConfig) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
+async fn delete_entry(target: &Path) -> Response {
     let result = match tokio::fs::metadata(target).await {
         Ok(metadata) if metadata.is_dir() => tokio::fs::remove_dir(target).await,
         Ok(_) => tokio::fs::remove_file(target).await,
@@ -402,15 +492,7 @@ async fn delete_entry(target: &Path, config: &FileServiceConfig) -> Response {
     }
 }
 
-async fn move_entry(
-    target: &Path,
-    headers: &HeaderMap,
-    root: &Path,
-    config: &FileServiceConfig,
-) -> Response {
-    if config.read_only {
-        return response(StatusCode::FORBIDDEN, "file service is read-only", []);
-    }
+async fn move_entry(target: &Path, headers: &HeaderMap, root: &Path) -> Response {
     let destination = match headers
         .get("destination")
         .and_then(|v| v.to_str().ok())
@@ -437,10 +519,10 @@ async fn move_entry(
     }
 }
 
-fn response(
+fn response<'a>(
     status: StatusCode,
     body: impl Into<Body>,
-    headers: impl IntoIterator<Item = (&'static str, &'static str)>,
+    headers: impl IntoIterator<Item = (&'static str, &'a str)>,
 ) -> Response {
     let mut builder = Response::builder().status(status);
     for (name, value) in headers {
@@ -503,4 +585,77 @@ mod tests {
         .unwrap();
         assert!(safe_path(directory.path(), Path::new("link")).is_err());
     }
+
+    #[tokio::test]
+    async fn changing_the_shared_folder_persists_and_updates_the_running_listener() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_file = directory.path().join("runtime.json");
+        let old_root = directory.path().join("original");
+        let new_root = directory.path().join("Новые файлы");
+        for (root, content) in [(&old_root, "old"), (&new_root, "new")] {
+            std::fs::create_dir(root).unwrap();
+            std::fs::write(root.join("shared.txt"), content).unwrap();
+        }
+        std::fs::write(
+            &config_file,
+            r#"{"files":{"enabled":true,"root_dir":"original","listen_port":32223},"private_key_file":"state/key"}"#,
+        )
+        .unwrap();
+        let files =
+            FileServiceSupervisor::new(crate::FileConfig::load(&config_file).unwrap().files);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown, receiver) = watch::channel(false);
+        let server = tokio::spawn(serve_listener(listener, files.config.subscribe(), receiver));
+        let download = || async {
+            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
+            connection
+                .write_all(
+                    b"GET /shared.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            connection.read_to_string(&mut response).await.unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 "));
+            body.to_owned()
+        };
+        assert_eq!(download().await, "old");
+        for invalid in [
+            PathBuf::from("relative"),
+            PathBuf::from("/"),
+            old_root.join("missing"),
+            new_root.join("shared.txt"),
+        ] {
+            assert!(files.set_root_dir(&config_file, &invalid).is_err());
+        }
+        assert!(
+            files
+                .set_root_dir(&directory.path().join("missing.json"), &new_root)
+                .is_err()
+        );
+        assert_eq!(files.root_dir(), old_root);
+        assert_eq!(download().await, "old");
+        assert_eq!(
+            files.set_root_dir(&config_file, &new_root).unwrap(),
+            new_root
+        );
+        assert_eq!(download().await, "new");
+        let reloaded = crate::FileConfig::load(&config_file).unwrap();
+        assert_eq!(reloaded.files.root_dir, new_root);
+        assert_eq!(reloaded.files.listen_port, 32223);
+        assert_eq!(
+            reloaded.private_key_file,
+            directory.path().join("state/key")
+        );
+        assert_eq!(
+            std::fs::read_to_string(old_root.join("shared.txt")).unwrap(),
+            "old"
+        );
+        shutdown.send(true).unwrap();
+        server.await.unwrap();
+    }
 }
+
+pub(crate) mod api;
