@@ -10,7 +10,7 @@
     <link rel="stylesheet" href="/xterm.css" />
     <script src="/map.js" defer></script>
     <script src="/xterm.js" defer></script>
-    <script src="/app.js" defer></script>
+    <script type="module" src="/app.js"></script>
   </head>
   <body>
     <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -101,7 +101,7 @@
 
     <div id="app" hidden>
       <aside class="sidebar">
-        <a href="#devices" class="brand" aria-label="Portal — главная">portal</a>
+        <a href="#network" class="brand" aria-label="Portal — главная">portal</a>
         <div class="workspace">
           <div>
             <strong id="workspace-name">Сеть Portal</strong
@@ -110,19 +110,12 @@
           <svg class="icon"><use href="#i-lock" /></svg>
         </div>
         <nav aria-label="Основная навигация">
-          <a href="#devices" data-page="devices" class="nav-link"
-            ><svg class="icon"><use href="#i-devices" /></svg>Устройства<span
-              class="nav-count"
-              >0</span
-            ></a
-          >
-          <a href="#network" data-page="network" class="nav-link"><svg class="icon"><use href="#i-server" /></svg>Сеть и аккаунт</a>
-          <a href="#map" data-page="map" class="nav-link"><svg class="icon"><use href="#i-lock" /></svg>Карта разрешений</a>
-          <a href="#terminal" class="nav-link"><svg class="icon"><use href="#i-laptop" /></svg>Терминал</a>
-          <a href="#files" class="nav-link"><svg class="icon"><use href="#i-server" /></svg>Файлы</a>
-          <a href="#diagnostics" data-page="diagnostics" class="nav-link"
-            ><svg class="icon"><use href="#i-pulse" /></svg>Диагностика</a
-          >
+          <a href="#devices" data-page="devices" class="nav-link" hidden><svg class="icon"><use href="#i-devices" /></svg>Устройства<span class="nav-count">0</span></a>
+          <a href="#network" data-page="network" class="nav-link active" aria-current="page"><svg class="icon"><use href="#i-server" /></svg>Сеть и аккаунт</a>
+          <a href="#map" data-page="map" class="nav-link" hidden><svg class="icon"><use href="#i-lock" /></svg>Карта разрешений</a>
+          <a href="#terminal" data-page="terminal" class="nav-link" hidden><svg class="icon"><use href="#i-laptop" /></svg>Терминал</a>
+          <a href="#files" data-page="files" class="nav-link" hidden><svg class="icon"><use href="#i-server" /></svg>Файлы</a>
+          <a href="#diagnostics" data-page="diagnostics" class="nav-link" hidden><svg class="icon"><use href="#i-pulse" /></svg>Диагностика</a>
         </nav>
         <div class="sidebar-bottom">
           <div class="local-device">
@@ -157,7 +150,7 @@
             role="status"
             hidden
           ></div>
-          <section id="devices" class="page" aria-labelledby="devices-title">
+          <section id="devices" class="page" aria-labelledby="devices-title" hidden>
             <div class="page-heading">
               <div>
                 <h1 id="devices-title">Устройства <span class="small-count" id="device-count">0</span></h1>
@@ -183,9 +176,9 @@
             <div id="device-list" class="device-list"></div>
           </section>
 
-          <section id="network" class="page" aria-labelledby="network-title" hidden>
+          <section id="network" class="page" aria-labelledby="network-title">
             <div class="page-heading"><div><h1 id="network-title">Подключиться к сети</h1>
-            <p class="subtitle">Войдите с токеном аккаунта или зарегистрируйтесь на своём координаторе.</p></div></div>
+            <p id="network-subtitle" class="subtitle">Войдите с токеном аккаунта или зарегистрируйтесь на своём координаторе.</p></div></div>
             <div class="diagnostic-card setup-card">
               <p id="network-error" class="form-error" role="alert" hidden></p>
               <form id="network-form">
@@ -238,20 +231,23 @@
               <form id="terminal-form" class="terminal-toolbar">
                 <label>Устройство<select id="terminal-device" required><option value="">Выберите устройство</option></select></label>
                 <label>Пользователь<input id="terminal-user" value="portal" maxlength="32" autocomplete="off" /></label>
-                <button class="button primary" id="terminal-open" type="submit">Открыть сессию</button>
+                <button class="button primary" id="terminal-open" type="submit" disabled>Открыть сессию</button>
                 <button class="button secondary" id="terminal-close" type="button" disabled>Закрыть</button>
               </form>
-              <p id="terminal-status" class="scope-note" role="status">Выберите устройство с разрешённым терминальным доступом.</p>
+              <p id="terminal-status" class="scope-note" role="status">Выберите устройство с доступным терминалом.</p>
               <div id="terminal-screen" class="terminal-screen" tabindex="0" aria-label="Удалённый терминал"></div>
             </div>
           </section>
           <section id="files" class="page" aria-labelledby="files-title" hidden>
-            <div class="page-heading"><div><h1 id="files-title">File Explorer</h1><p class="subtitle">Файлы передаются через прямой путь Portal при отдельном разрешении.</p></div></div>
+            <div class="page-heading">
+              <div><h1 id="files-title">File Explorer</h1><p class="subtitle">Файлы передаются через прямой путь Portal при отдельном разрешении.</p></div>
+              <button id="files-settings-open" class="button secondary" type="button" aria-haspopup="dialog" hidden>Папка обмена</button>
+            </div>
             <div class="diagnostic-card">
-              <div class="terminal-toolbar"><label>Устройство<select id="files-device" required><option value="">Выберите устройство</option></select></label><button class="button secondary" id="files-up" type="button">Вверх</button><button class="button secondary" id="files-refresh" type="button">Обновить</button></div>
-              <p id="files-status" class="scope-note" role="status">Выберите устройство с разрешённым доступом к файлам.</p>
+              <div class="terminal-toolbar"><label>Устройство<select id="files-device" required><option value="">Выберите устройство</option></select></label><button class="button secondary" id="files-up" type="button" disabled>Вверх</button><button class="button secondary" id="files-refresh" type="button" disabled>Обновить</button></div>
+              <p id="files-status" class="scope-note" role="status">Выберите устройство с доступным файловым сервисом.</p>
               <nav id="files-breadcrumbs" class="scope-note" aria-label="Путь каталога"></nav>
-              <div class="setup-tabs"><label class="button secondary" for="files-upload">Загрузить файл<input id="files-upload" type="file" hidden /></label><button id="files-mkdir" class="button secondary" type="button">Новый каталог</button></div>
+              <div class="setup-tabs"><label class="button secondary" for="files-upload">Загрузить файл<input id="files-upload" type="file" hidden disabled /></label><button id="files-mkdir" class="button secondary" type="button" disabled>Новый каталог</button></div>
               <div id="files-list" class="device-list" role="table" aria-label="Файлы и каталоги"></div>
             </div>
           </section>
@@ -292,6 +288,20 @@
         </main>
       </div>
 
+      <dialog id="files-settings-dialog" aria-labelledby="files-settings-title">
+        <div class="dialog-heading">
+          <h2 id="files-settings-title">Папка обмена на этом устройстве</h2>
+          <button id="files-settings-close" class="icon-button" type="button" aria-label="Закрыть">×</button>
+        </div>
+        <form id="files-settings-form">
+          <label for="files-root" class="rule-field">Абсолютный путь
+            <input id="files-root" type="text" autocomplete="off" spellcheck="false" autofocus required />
+          </label>
+          <p class="scope-note">Укажите существующую папку. Её содержимое будет доступно устройствам с разрешением на обмен файлами.</p>
+          <p id="files-settings-error" class="form-error" role="alert" hidden></p>
+          <button id="files-settings-save" class="button primary" type="submit">Сохранить</button>
+        </form>
+      </dialog>
       <dialog id="details-dialog" aria-labelledby="details-title">
         <div class="dialog-heading">
           <h2 id="details-title">Параметры устройства</h2>
@@ -333,7 +343,7 @@
           <h3>Запросить доступ у владельца</h3>
           <p class="scope-note">Запрос отправляется от этого устройства. Владелец сможет принять или отклонить его.</p>
           <label>TCP-порты на устройстве получателя<input id="request-ports" placeholder="22, 443, 8080" /></label>
-          <label class="service-option"><input id="request-files" type="checkbox" /> Разрешить File Explorer</label>
+          <fieldset id="request-services" class="service-options"><legend>Сервисы</legend></fieldset>
           <button id="request-access-submit" class="button primary" type="submit">Отправить запрос доступа</button>
           <p id="request-access-error" class="form-error" role="alert" hidden></p>
         </form>
