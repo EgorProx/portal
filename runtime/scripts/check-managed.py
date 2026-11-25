@@ -17,8 +17,8 @@ import time
 import urllib.error
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "target/debug"
+from system_checks import BIN, enable_loopback, require_isolated_user_namespace, stop, wait_for
+
 PROCESSES = []
 LOGS = []
 os.umask(0o077)
@@ -43,19 +43,6 @@ def write_json(path, value):
     temp.replace(path)
 
 
-def wait_for(check, description, seconds=12):
-    deadline = time.monotonic() + seconds
-    last = None
-    while time.monotonic() < deadline:
-        try:
-            if check():
-                return
-        except (OSError, ValueError, urllib.error.URLError, subprocess.CalledProcessError) as error:
-            last = error
-        time.sleep(0.1)
-    raise AssertionError(f"timeout: {description}; last error: {last}")
-
-
 def command(config, operation, **values):
     body = json.dumps(dict(operation=operation, **values))
     # Execute in the device's network namespace, keeping the parent client's
@@ -75,6 +62,59 @@ def echo(address, port=8080, connection=None):
     connection.sendall(b"portal\n")
     assert connection.recv(64) == b"portal\n"
     return connection
+
+
+def check_remote_services(client, device_id, port, shared):
+    base = "http://127.0.0.1:51821/api/v1"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {"Authorization": "Bearer " + Path(client["api_token_file"]).read_text().strip()}
+    snapshot = urllib.request.Request(f"{base}/snapshot", headers=headers)
+    def device_snapshot():
+        with opener.open(snapshot, timeout=5) as response:
+            return json.load(response)
+
+    def files_port():
+        peers = device_snapshot()["peers"]
+        return next(peer["services"].get("files") for peer in peers if peer["device_id"] == device_id)
+
+    assert device_snapshot()["files"] is None
+    wait_for(lambda: files_port() == port, "remote file service announcement")
+    terminal = urllib.request.Request(
+        f"{base}/terminal/session",
+        data=json.dumps({"device_id": device_id}).encode(),
+        headers={**headers, "Content-Type": "application/json"},
+    )
+    try:
+        opener.open(terminal, timeout=5)
+    except urllib.error.HTTPError as error:
+        assert error.code == 503
+    else:
+        raise AssertionError("an offline terminal issued a session ticket")
+
+    url = f"{base}/files/{device_id}/"
+    listing = urllib.request.Request(url, headers=dict(headers, Depth="1"), method="PROPFIND")
+    with opener.open(listing, timeout=35) as response:
+        assert response.status == 207
+        assert b"/shared.txt" in response.read()
+    download = urllib.request.Request(url + "shared.txt", headers=headers)
+    with opener.open(download, timeout=35) as response:
+        assert response.read() == b"Portal WebDAV\n"
+
+    stopped = shared.with_name("shared-offline")
+    shared.rename(stopped)
+    try:
+        wait_for(lambda: files_port() is None, "file service withdrawal")
+        try:
+            opener.open(listing, timeout=5)
+        except urllib.error.HTTPError as error:
+            assert error.code == 503
+        else:
+            raise AssertionError("an offline file service could still be opened")
+    finally:
+        stopped.rename(shared)
+    wait_for(lambda: files_port() == port, "file service announcement after recovery")
+    with opener.open(download, timeout=35) as response:
+        assert response.read() == b"Portal WebDAV\n"
 
 
 def denied(address, port=8080, connection=None):
@@ -138,11 +178,12 @@ def setup_nat(directory, namespace):
     # Enter B via its persistent namespace process rather than a global netns mount.
     peer_pid = namespace[2]
     run("ip", "link", "set", "client", "netns", peer_pid, prefix=gateway_ns)
-    run("ip", "addr", "add", "10.77.0.1/24", "dev", "lan", prefix=gateway_ns)
+    # Keep the physical NAT LAN separate from the coordinator’s virtual pool.
+    run("ip", "addr", "add", "172.30.50.1/24", "dev", "lan", prefix=gateway_ns)
     run("ip", "link", "set", "lan", "up", prefix=gateway_ns)
-    run("ip", "addr", "add", "10.77.0.2/24", "dev", "client", prefix=namespace)
+    run("ip", "addr", "add", "172.30.50.2/24", "dev", "client", prefix=namespace)
     run("ip", "link", "set", "client", "up", prefix=namespace)
-    run("ip", "route", "add", "default", "via", "10.77.0.1", prefix=namespace)
+    run("ip", "route", "add", "default", "via", "172.30.50.1", prefix=namespace)
     run("sysctl", "-qw", "net.ipv4.ip_forward=1", prefix=gateway_ns)
     rules = """table ip portal_test {
  chain forward {
@@ -152,8 +193,8 @@ def setup_nat(directory, namespace):
  }
  chain postrouting {
   type nat hook postrouting priority srcnat; policy accept;
-  oifname "pb" ip saddr 10.77.0.2 udp sport 51820 snat to 192.0.2.2:45678
-  oifname "pb" ip saddr 10.77.0.2 masquerade
+  oifname "pb" ip saddr 172.30.50.2 udp sport 51820 snat to 192.0.2.2:45678
+  oifname "pb" ip saddr 172.30.50.2 masquerade
  }
 }
 """
@@ -162,12 +203,11 @@ def setup_nat(directory, namespace):
 
 
 def main(directory):
-    assert os.geteuid() == 0, "run using unshare --user --map-root-user --net"
-    assert Path("/proc/self/uid_map").read_text().split()[2] == "1", "use an isolated user namespace"
+    require_isolated_user_namespace()
     peer_namespace = spawn("namespace", ["unshare", "--net", "sleep", "infinity"], directory)
     namespace = ("nsenter", "--target", str(peer_namespace.pid), "--net", "--")
     wait_for(lambda: Path(f"/proc/{peer_namespace.pid}/ns/net").readlink() != Path("/proc/self/ns/net").readlink(), "peer namespace")
-    run("ip", "link", "set", "lo", "up")
+    enable_loopback()
     run("ip", "link", "add", "pa", "type", "veth", "peer", "name", "pb")
     run("ip", "link", "set", "pb", "netns", peer_namespace.pid)
     run("ip", "addr", "add", "192.0.2.1/24", "dev", "pa")
@@ -196,8 +236,13 @@ def main(directory):
         run(BIN / "portal", "keygen", "--private-key-file", state / "device.key")
         write_json(state / "policy.json", {})
         config = {"tun_name": "portal0", "private_key_file": str(state / "device.key"), "listen": "0.0.0.0:51820", "workers": 2, "api_token_file": str(state / "api.token"), "coordinator": {"url": "https://192.0.2.1:8443", "device_name": name, "credential_file": str(state / "device.json"), "policy_file": str(state / "policy.json"), "map_file": str(state / "map.json"), "ca_file": str(directory / "tls.pem"), "endpoints": [endpoint]}}
-        if nat and name == "b":
-            config["coordinator"]["endpoints"] = []
+        if name == "b":
+            shared = state / "shared"
+            shared.mkdir(mode=0o700)
+            (shared / "shared.txt").write_text("Portal WebDAV\n")
+            config["files"] = {"enabled": True, "root_dir": str(shared), "listen_port": 32223}
+            if nat:
+                config["coordinator"]["endpoints"] = []
 
         write_json(state / "runtime.json", config)
         run(BIN / "portal", "enroll", "--config", state / "runtime.json", "--user-token-file", owner_token)
@@ -207,7 +252,7 @@ def main(directory):
     b["_namespace"] = namespace
     identity_a = json.loads(Path(a["coordinator"]["credential_file"]).read_text())["device"]
     identity_b = json.loads(Path(b["coordinator"]["credential_file"]).read_text())["device"]
-    grant = {identity_a["public_key"]: {"tcp": [8080]}}
+    grant = {identity_a["public_key"]: {"tcp": [8080], "services": ["files", "terminal"]}}
     write_json(Path(b["coordinator"]["policy_file"]), grant)
 
     if nat:
@@ -269,6 +314,8 @@ else:
 """
     assert run("python3", "-c", reverse_probe, identity_a["ipv4"], prefix=namespace) == "denied"
     print("PASS: P2P request/ACK, IPv4/IPv6 TCP, denied neighboring port and denied reverse access for the same owner", flush=True)
+    check_remote_services(a, identity_b["id"], b["files"]["listen_port"], Path(b["files"]["root_dir"]))
+    print("PASS: stopped terminal is rejected; WebDAV uses its advertised port and access follows service health", flush=True)
     try:
         command(a, "peer_remove", public_key=identity_b["public_key"])
     except subprocess.CalledProcessError:
@@ -277,8 +324,7 @@ else:
         raise AssertionError("manual API changed managed peers")
 
     live = echo(identity_b["ipv4"])
-    coordinator.terminate()
-    coordinator.wait(timeout=5)
+    stop(coordinator)
     write_json(Path(b["coordinator"]["policy_file"]), {})
     time.sleep(1.5)
     assert denied(identity_b["ipv4"], connection=live), "offline local revocation left established flow open"
@@ -312,10 +358,4 @@ with tempfile.TemporaryDirectory(prefix="portal-managed-") as temp:
         raise
     finally:
         for process in reversed(PROCESSES):
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            stop(process)
