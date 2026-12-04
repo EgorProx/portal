@@ -1,0 +1,10 @@
+{
+  "name": "mkps-swagger-preview",
+  "private": true,
+  "scripts": {
+    "start": "node serve.mjs"
+  },
+  "dependencies": {
+    "swagger-ui-dist": "5.36.0"
+  }
+}
