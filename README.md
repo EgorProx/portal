@@ -153,6 +153,20 @@ python3 runtime/scripts/check-web.py
 python3 runtime/scripts/check-web-network.py
 ```
 
+## Документация API (Swagger UI)
+
+API координатора описан в формате OpenAPI 3.0.3 в файле [coordinator/openapi.json](coordinator/openapi.json) (25 операций для работы с учётными записями, устройствами, политиками и запросами доступа, а также согласования соединений).
+
+Для локального просмотра интерактивной документации Swagger UI требуются Node.js и npm:
+
+```sh
+cd docs/swagger
+npm ci
+npm start
+```
+
+После запуска откройте `http://127.0.0.1:8086/` в браузере. Для просмотра схемы запускать координатор не требуется.
+
 ## Документация
 
 - [Управляемый runtime и параметры запуска](docs/RUNTIME.md)
